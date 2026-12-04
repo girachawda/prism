@@ -1,9 +1,7 @@
 # frozen_string_literal: true
 # :markup: markdown
 
-require "strscan"
 require_relative "../../polyfill/append_as_bytes"
-require_relative "../../polyfill/scan_byte"
 
 module Prism
   module Translation
@@ -651,19 +649,27 @@ module Prism
               string.gsub(/\\(#{Regexp.escape(delimiter)})/, '\1')
             end
           elsif interpolation?(quote)
+            # Matching a regular expression against a string with an invalid byte
+            # sequence raises, so unescaping one raises the same error.
+            raise ArgumentError, "invalid byte sequence in #{string.encoding}" unless string.valid_encoding?
+
+            # Escape sequences are made of ASCII characters, so they are read from a
+            # binary copy of the string, where every offset is a byte offset.
+            bytes = string.b
+            offset = 0
+
             # Appending individual escape sequences may force the string out of its intended
             # encoding. Start out with binary and force it back later.
             result = "".b
 
-            scanner = StringScanner.new(string)
-            while (skipped = scanner.skip_until(/\\/))
-              # Append what was just skipped over, excluding the found backslash.
-              result.append_as_bytes(string.byteslice(scanner.pos - skipped, skipped - 1))
-              escape_read(result, scanner, false, false)
+            while (index = bytes.index("\\", offset))
+              # Append what comes before the backslash, then read the escape after it.
+              result.append_as_bytes(bytes.byteslice(offset, index - offset))
+              offset = escape_read(result, string, bytes, index + 1, false, false)
             end
 
             # Add remaining chars
-            result.append_as_bytes(string.byteslice(scanner.pos..))
+            result.append_as_bytes(bytes.byteslice(offset..))
             result.force_encoding(source_buffer.source.encoding)
           else
             delimiters = Regexp.escape("#{delimiter}#{DELIMITER_SYMETRY[delimiter]}")
@@ -695,44 +701,88 @@ module Prism
           value
         end
 
-        # Read an escape out of the string scanner, given the control and meta
-        # flags, and push the unescaped value into the result.
-        def escape_read(result, scanner, control, meta)
-          if scanner.skip("\n")
+        # Read the escape that starts at the given byte offset, just after a
+        # backslash, given the control and meta flags. Push the unescaped value
+        # into the result, and return the byte offset after the escape. The
+        # escape is read from the binary copy of the string, while the string
+        # itself decides which characters are printable in its encoding.
+        def escape_read(result, string, bytes, offset, control, meta)
+          character = bytes.byteslice(offset, 1)
+
+          if character == "\n"
             # Line continuation
-          elsif (value = ESCAPES[scanner.peek(1)])
+            offset + 1
+          elsif (value = ESCAPES[character])
             # Simple single-character escape sequences like \n
             result.append_as_bytes(value)
-            scanner.pos += 1
-          elsif (value = scanner.scan(/[0-7]{1,3}/))
+            offset + 1
+          elsif character >= "0" && character <= "7" && (match = /\G[0-7]{1,3}/.match(bytes, offset))
             # \nnn
-            result.append_as_bytes(escape_build(value.to_i(8), control, meta))
-          elsif (value = scanner.scan(/x[0-9a-fA-F]{1,2}/))
+            result.append_as_bytes(escape_build(match[0].to_i(8), control, meta))
+            match.end(0)
+          elsif character == "x" && (match = /\Gx([0-9a-fA-F]{1,2})/.match(bytes, offset))
             # \xnn
-            result.append_as_bytes(escape_build(value[1..].to_i(16), control, meta))
-          elsif (value = scanner.scan(/u[0-9a-fA-F]{4}/))
+            result.append_as_bytes(escape_build(match[1].to_i(16), control, meta))
+            match.end(0)
+          elsif character == "u" && (match = /\Gu([0-9a-fA-F]{4})/.match(bytes, offset))
             # \unnnn
-            result.append_as_bytes(value[1..].hex.chr(Encoding::UTF_8))
-          elsif scanner.skip("u{}")
+            result.append_as_bytes(match[1].hex.chr(Encoding::UTF_8))
+            match.end(0)
+          elsif character == "u" && bytes.byteslice(offset, 3) == "u{}"
             # https://github.com/whitequark/parser/issues/856
-          elsif (value = scanner.scan(/u{.*?}/))
+            offset + 3
+          elsif character == "u" && (match = /\Gu{(.*?)}/.match(bytes, offset))
             # \u{nnnn ...}
-            value[2..-2].split.each do |unicode|
+            match[1].split.each do |unicode|
               result.append_as_bytes(unicode.hex.chr(Encoding::UTF_8))
             end
-          elsif (value = scanner.scan(/c\\?(?=[[:print:]])|C-\\?(?=[[:print:]])/))
-            # \cx or \C-x where x is an ASCII printable character
-            escape_read(result, scanner, true, meta)
-          elsif (value = scanner.scan(/M-\\?(?=[[:print:]])/))
-            # \M-x where x is an ASCII printable character
-            escape_read(result, scanner, control, true)
-          elsif (byte = scanner.scan_byte)
+            match.end(0)
+          elsif character == "c" && (target = escape_target(string, bytes, offset + 1))
+            # \cx where x is a printable character
+            escape_read(result, string, bytes, target, true, meta)
+          elsif character == "C" && bytes.getbyte(offset + 1) == 0x2d && (target = escape_target(string, bytes, offset + 2)) # ASCII '-'
+            # \C-x where x is a printable character
+            escape_read(result, string, bytes, target, true, meta)
+          elsif character == "M" && bytes.getbyte(offset + 1) == 0x2d && (target = escape_target(string, bytes, offset + 2)) # ASCII '-'
+            # \M-x where x is a printable character
+            escape_read(result, string, bytes, target, control, true)
+          elsif (byte = bytes.getbyte(offset))
             # Something else after an escape.
             if control && byte == 0x3f # ASCII '?'
               result.append_as_bytes(escape_build(0x7f, false, meta))
             else
               result.append_as_bytes(escape_build(byte, control, meta))
             end
+            offset + 1
+          else
+            # The string ends with a backslash.
+            offset
+          end
+        end
+
+        # The character that \c, \C-, or \M- applies to may follow a backslash,
+        # and must be printable. Return the byte offset of that character, or
+        # nil if there isn't one.
+        def escape_target(string, bytes, offset)
+          if bytes.getbyte(offset) == 0x5c && printable?(string, bytes, offset + 1) # ASCII '\'
+            offset + 1
+          elsif printable?(string, bytes, offset)
+            offset
+          end
+        end
+
+        # Whether the character at the given byte offset of the string is
+        # printable in the encoding of the string.
+        def printable?(string, bytes, offset)
+          byte = bytes.getbyte(offset) or return false
+
+          if byte < 0x80 && string.encoding.ascii_compatible?
+            # ASCII characters from space to tilde are printable.
+            byte >= 0x20 && byte < 0x7f
+          else
+            # No character is longer than 8 bytes, so only those are sliced off
+            # rather than the rest of the string.
+            string.byteslice(offset, 8).chr.match?(/[[:print:]]/)
           end
         end
 

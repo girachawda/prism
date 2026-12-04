@@ -221,6 +221,41 @@ module Prism
       assert_nil(parser.parse_with_comments(buffer)[0])
     end
 
+    # Escapes are read byte by byte, so these put characters that are not
+    # ASCII right after a backslash, and around other escapes, in each kind of
+    # literal that unescapes like a double-quoted string.
+    def test_escapes_around_multibyte_characters
+      [
+        %q{"\é"},
+        %q{"a\éb"},
+        %q{"\あ\n"},
+        %q{"\😀x"},
+        %q{"\\\\\é"},
+        %Q{"é\\\nあ"},
+        %q{"é\u00e9\u{e9 3042}あ"},
+        %q{"\u{1F600}\😀\uFFFF"},
+        %q{"\xe3\x81\x82"},
+        %q{"\343\201\202"},
+        %q{"\xe3\x81"},
+        %q{"\c?"},
+        %q{"\M-\c?"},
+        %q{"\c\x41\c?"},
+        %q{%Q(\é\))},
+        %q{%(\é\))},
+        %q{%W[\é a\ b]},
+        %q{%I[\é a\ b]},
+        %q{:"\é"},
+        %q{?\é},
+        %q{`\é`},
+        %q{x = "\é#{1}\あ"},
+        %Q{<<~E\n  \\é\n    \\tあ\nE\n},
+        %Q{<<-"E"\n\\😀\\n\nE\n},
+        %Q{# encoding: binary\n"\\xe3\\x81\\x82\\M-\\c?\\377\\\\"}.b
+      ].each do |source|
+        assert_equal_escapes(source)
+      end
+    end
+
     def test_it_block_parameter_syntax
       assert_new_syntax("3.4/it.txt", Prism::Translation::Parser34) do
         s(:begin,
@@ -289,6 +324,21 @@ module Prism
       elsif compare_asts
         assert_equal expected_ast, actual_ast, -> { assert_equal_asts_message(expected_ast, actual_ast) }
       end
+    end
+
+    def assert_equal_escapes(source)
+      buffer = Parser::Source::Buffer.new("(string)", 1)
+      buffer.source = source
+
+      parser = Parser::Ruby33.new
+      parser.diagnostics.consumer = ->(*) {}
+      parser.diagnostics.all_errors_are_fatal = true
+
+      expected_ast, _, expected_tokens = ignore_warnings { parser.tokenize(buffer) }
+      actual_ast, _, actual_tokens = ignore_warnings { Prism::Translation::Parser33.new.tokenize(buffer) }
+
+      assert_equal expected_ast, actual_ast, source.inspect
+      assert_equal_tokens(expected_tokens, actual_tokens)
     end
 
     def assert_equal_asts_message(expected_ast, actual_ast)

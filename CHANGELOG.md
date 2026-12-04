@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/) a
 ### Changed
 
 - `Prism::Translation::Parser` now returns a `nil` AST whenever an error is reported and errors are not fatal, matching the parser gem.
+- `Prism::Translation::Parser` no longer requires `strscan`. Escapes in strings are read with plain `String` methods instead of `StringScanner`, and the `StringScanner#scan_byte` polyfill was removed.
 - `Prism::Source#encoding` and `Prism::Result#encoding` now return binary for a binary source that contains UTF-8 characters, instead of UTF-8. The string of such a source is still read as UTF-8 for locations.
 - Parsing a binary source that contains UTF-8 characters with `freeze: true` no longer raises a `FrozenError`.
 - `Prism::ParseResult#errors_format` now measures its carets in characters rather than bytes, so they line up under lines that hold multibyte characters.
