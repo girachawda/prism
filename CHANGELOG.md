@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/) a
 
 ## [Unreleased]
 
+### Changed
+
+- `Prism::Translation::Parser` no longer requires `strscan`. Escapes in strings are read with plain `String` methods instead of `StringScanner`, and the `StringScanner#scan_byte` polyfill was removed.
+
 ## [2.3.0] - 2026-12-11
 
 ### Added

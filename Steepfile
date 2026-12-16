@@ -6,7 +6,6 @@ target :lib do
 
   library "cgi"
   library "pp"
-  library "strscan"
 
   # Ignored because it requires other libraries.
   ignore "lib/prism/translation"
