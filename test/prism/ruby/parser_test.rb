@@ -256,6 +256,75 @@ module Prism
       end
     end
 
+    def test_escapes_numeric_and_control_edge_cases
+      [
+        %q{"\a\b\e\f\n\r\s\t\v\\\\"},
+        %q{"\0\7\07\77\101\377\777\7778\08"},
+        %q{"\x0\x4\x41\xff\xFF\x41z\x4z"},
+        %q{"\u0000\u0041\u007f\u0080\u00e9\u07ff\u0800\u3042\ud7ff\ue000\uffff"},
+        %Q{"\\u{41}\\u{ 41  42 }\\u{41\t3042 1F600 10FFFF}"},
+        %q{"\cA\c?\C-A\C-?\M-A\M-?\M-\c?\M-\C-?\c\x41\C-\x7a\M-\c\x41"},
+        %Q{"\\x41" * 10}
+      ].each do |source|
+        assert_equal_escapes(source)
+      end
+    end
+
+    # Multibyte encodings such as Shift_JIS, Windows-31J, Big5, and GBK use
+    # 0x5c as a valid trailing byte in multibyte characters (e.g. "表" is
+    # 0x95 0x5c in Shift_JIS). Unescaping must not mistake that trailing byte
+    # for an escape backslash, or a 0x7d trailing byte for a closing "}" in \u{}.
+    def test_escapes_with_trail_byte_backslash_encodings
+      lexer_class = Prism::Translation::Parser.const_get(:Lexer)
+
+      [
+        [Encoding::Shift_JIS, "\x95\\a\\n", "\x95\\a\n"],
+        [Encoding::Shift_JIS, "\\u{41\x81\x7d 42}", "AB"],
+        [Encoding::Windows_31J, "\x95\\a\\x41", "\x95\\aA"],
+        [Encoding::Big5, "\xa5\\a\\n", "\xa5\\a\n"],
+        [Encoding::GBK, "\x81\\a\\n", "\x81\\a\n"]
+      ].each do |encoding, raw, expected|
+        input = raw.b.force_encoding(encoding)
+        buffer = Parser::Source::Buffer.new("(#{encoding.name})", 1)
+        buffer.raw_source = "".dup.force_encoding(encoding)
+        lexer = lexer_class.new(buffer, [], ->(offset) { offset })
+
+        actual = lexer.send(:unescape_string, input, '"')
+        assert_equal(expected.b, actual.b, encoding.name)
+        assert_equal(encoding, actual.encoding, encoding.name)
+      end
+
+      if Prism::BACKEND != :FFI
+        buffer = Parser::Source::Buffer.new("(Shift_JIS)", 1)
+        buffer.raw_source = "# encoding: Shift_JIS\n\"\x95\\a\\n\"".b
+        _, _, tokens = ignore_warnings { Prism::Translation::Parser33.new.tokenize(buffer) }
+        string_token = tokens.find { |type, _| type == :tSTRING }
+
+        assert_not_nil(string_token)
+        assert_equal("\x95\\a\n".b, string_token[1][0].b)
+      end
+    end
+
+    def test_unescape_invalid_encoding_and_boundary_cases
+      lexer_class = Prism::Translation::Parser.const_get(:Lexer)
+      buffer = Parser::Source::Buffer.new("(unescape)", 1)
+      buffer.source = ""
+      lexer = lexer_class.new(buffer, [], ->(offset) { offset })
+
+      invalid_utf8 = "\xff\\n".b.force_encoding(Encoding::UTF_8)
+      assert_raise(ArgumentError) { lexer.send(:unescape_string, invalid_utf8, '"') }
+
+      assert_raise(RangeError) { lexer.send(:unescape_string, '\uD800', '"') }
+      assert_raise(RangeError) { lexer.send(:unescape_string, '\u{D800}', '"') }
+      assert_raise(RangeError) { lexer.send(:unescape_string, '\u{110000}', '"') }
+
+      assert_equal("abc", lexer.send(:unescape_string, "abc\\", '"'))
+      assert_equal("u{41\n42}", lexer.send(:unescape_string, "\\u{41\n42}", '"'))
+      assert_equal("xzz", lexer.send(:unescape_string, '\xzz', '"'))
+      assert_equal("u123", lexer.send(:unescape_string, '\u123', '"'))
+      assert_equal("", lexer.send(:unescape_string, '\u{}', '"'))
+    end
+
     def test_it_block_parameter_syntax
       assert_new_syntax("3.4/it.txt", Prism::Translation::Parser34) do
         s(:begin,
